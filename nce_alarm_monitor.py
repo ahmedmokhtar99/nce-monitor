@@ -14,6 +14,7 @@ NCE Alarm Monitor - LR / FTTS
 التشغيل: دبل كليك على ملف nce_alarm_monitor.pyw (من غير شاشة CMD). نفس الكود، بس امتداد .pyw بيقفل الـ CMD.
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
+NEW Update 
 """
 
 import base64
