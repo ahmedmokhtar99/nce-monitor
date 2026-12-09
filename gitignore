@@ -1,0 +1,4 @@
+credentials.json
+*.bak
+*.new
+ssh_api_debug.txt
