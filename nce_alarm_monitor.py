@@ -14,7 +14,6 @@ NCE Alarm Monitor - LR / FTTS
 التشغيل: دبل كليك على ملف nce_alarm_monitor.pyw (من غير شاشة CMD). نفس الكود، بس امتداد .pyw بيقفل الـ CMD.
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
-NEW Update 22
 """
 
 import base64
@@ -36,45 +35,57 @@ import urllib.request
 from datetime import datetime, timedelta
 
 # ===================== التحديث التلقائي من GitHub =====================
-# غيّر السطر ده برابط الـ raw بتاع الملف عندك (الـ repo لازم يكون Public)
 AUTO_UPDATE = True
 UPDATE_URL = "https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
 
 
 def _auto_update():
-    """بيقارن الملف الحالي بالنسخة على GitHub، ولو مختلفة بينزّلها ويعيد التشغيل. أي فشل (نت/غلط) بيتجاهله."""
-    if not AUTO_UPDATE or "USERNAME" in UPDATE_URL or os.environ.get("NCE_JUST_UPDATED") == "1":
-        return
+    """بيقارن الملف الحالي بالنسخة على GitHub، ولو مختلفة بينزّلها ويعيد التشغيل. النتيجة بتتكتب في update_log.txt"""
+    me = os.path.abspath(sys.argv[0])
+    logf = os.path.join(os.path.dirname(me), "update_log.txt")
+
+    def note(msg):
+        try:
+            with open(logf, "w", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
+        except Exception:
+            pass
+
+    if not AUTO_UPDATE:
+        return note("AUTO_UPDATE = False")
+    if "USERNAME" in UPDATE_URL:
+        return note("UPDATE_URL لسه فيه USERNAME - غيّره برابطك")
+    if os.environ.get("NCE_JUST_UPDATED") == "1":
+        return note("اتحدّث دلوقتي وأعاد التشغيل")
     try:
-        me = os.path.abspath(sys.argv[0])
         if not os.path.isfile(me):
-            return
+            return note("مش لاقي الملف: " + me)
         req = urllib.request.Request(UPDATE_URL + "?t=" + str(int(time.time())),
                                      headers={"User-Agent": "nce-updater", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=6) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             new = r.read()
         if len(new) < 1000:
-            return
+            return note("الملف اللي اتنزل صغير ومريب (%d bytes)" % len(new))
         with open(me, "rb") as f:
             cur = f.read()
         if new.replace(b"\r\n", b"\n") == cur.replace(b"\r\n", b"\n"):
-            return
-        compile(new, "update_check", "exec")          # يتأكد إن الكود سليم قبل ما يستبدل
+            return note("مفيش تحديث - نفس النسخة")
+        compile(new, "update_check", "exec")
         tmp = me + ".new"
         with open(tmp, "wb") as f:
             f.write(new)
         try:
-            os.replace(me, me + ".bak")               # نسخة احتياطية من القديم
+            os.replace(me, me + ".bak")
         except Exception:
             pass
         os.replace(tmp, me)
-        env = dict(os.environ, NCE_JUST_UPDATED="1")
-        subprocess.Popen([sys.executable, me] + sys.argv[1:], env=env)
+        note("اتحدّث بنجاح (%d bytes)" % len(new))
+        subprocess.Popen([sys.executable, me] + sys.argv[1:], env=dict(os.environ, NCE_JUST_UPDATED="1"))
         sys.exit(0)
     except SystemExit:
         raise
-    except Exception:
-        pass
+    except Exception as e:
+        note("فشل: %r" % (e,))
 
 
 _auto_update()
