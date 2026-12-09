@@ -14,7 +14,6 @@ NCE Alarm Monitor - LR / FTTS
 التشغيل: دبل كليك على ملف nce_alarm_monitor.pyw (من غير شاشة CMD). نفس الكود، بس امتداد .pyw بيقفل الـ CMD.
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
-new update 22223
 """
 
 import base64
@@ -40,6 +39,37 @@ AUTO_UPDATE = True
 UPDATE_URL = "https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
 
 
+def _http_get(url, timeout=10):
+    """urllib عادي، ولو فشل (زي 407 Proxy) بيجرّب PowerShell بحساب ويندوز الحالي من غير باسورد."""
+    req = urllib.request.Request(url, headers={"User-Agent": "nce-updater", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except Exception as first:
+        if os.name != "nt":
+            raise
+        tmp = os.path.join(os.environ.get("TEMP") or os.path.dirname(os.path.abspath(sys.argv[0])), "nce_update_dl.tmp")
+        ps = ("$ErrorActionPreference='Stop';"
+              "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+              "$w=New-Object System.Net.WebClient;"
+              "$p=[System.Net.WebRequest]::GetSystemWebProxy();"
+              "$p.Credentials=[System.Net.CredentialCache]::DefaultCredentials;"
+              "$w.Proxy=$p;$w.DownloadFile('%s','%s')" % (url, tmp))
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           check=True, timeout=40, creationflags=0x08000000,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with open(tmp, "rb") as fh:
+                data = fh.read()
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            return data
+        except Exception as second:
+            raise RuntimeError("urllib: %r | powershell: %r" % (first, second))
+
+
 def _auto_update():
     """بيقارن الملف الحالي بالنسخة على GitHub، ولو مختلفة بينزّلها ويعيد التشغيل. النتيجة بتتكتب في update_log.txt"""
     me = os.path.abspath(sys.argv[0])
@@ -61,10 +91,7 @@ def _auto_update():
     try:
         if not os.path.isfile(me):
             return note("مش لاقي الملف: " + me)
-        req = urllib.request.Request(UPDATE_URL + "?t=" + str(int(time.time())),
-                                     headers={"User-Agent": "nce-updater", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            new = r.read()
+        new = _http_get(UPDATE_URL + "?t=" + str(int(time.time())))
         if len(new) < 1000:
             return note("الملف اللي اتنزل صغير ومريب (%d bytes)" % len(new))
         with open(me, "rb") as f:
