@@ -6289,7 +6289,9 @@ def _ssh_run(ip, work):
 
 def parse_tunnels(txt):
     rows = []
-    for l in txt.splitlines():
+    if isinstance(txt, (list, tuple)):
+        txt = "\n".join(txt)
+    for l in (txt or "").splitlines():
         m = re.match(r"\s*(Tun\S+)\s+(\S+)\s+(\S+)\s+(.*)", l)
         if m:
             rows.append((m.group(1), m.group(2).lower(), m.group(3).lower(), m.group(4).strip()))
@@ -6298,7 +6300,9 @@ def parse_tunnels(txt):
 
 def parse_bfd(txt):
     rows = []
-    for l in txt.splitlines():
+    if isinstance(txt, (list, tuple)):
+        txt = "\n".join(txt)
+    for l in (txt or "").splitlines():
         m = re.match(r"\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", l)
         if m:
             rows.append((m.group(3), m.group(4), m.group(6)))      # (peer ip, state, interface)
@@ -6308,7 +6312,10 @@ def parse_bfd(txt):
 def lr_up_check(ip, lr_no, mtxs, port):
     """بعد ما LR يقوم، على الهاب: (1) كل التونلز ناحية الـ MTX (PHY و Protocol) up  (2) كل BFD sessions على بورت الـ LR State=Up.
     بيرجّع {"ok": bool, "note": "tunnel down" / "bfd down" / ...} او None لو الفحص ماتمش."""
-    def work(run):
+    def work(run_raw):
+        def run(cmd):                       # run_command بيرجّع list من السطور، والـ parsers محتاجة نص
+            r = run_raw(cmd)
+            return "\n".join(r) if isinstance(r, (list, tuple)) else str(r or "")
         bad = []
         for mtx in (mtxs or []):
             for nm in [mtx] + ([MTX_ALIAS[mtx]] if mtx in MTX_ALIAS else []):         # لو الاسم الاول ملقاش تونلز نجرب التاني
