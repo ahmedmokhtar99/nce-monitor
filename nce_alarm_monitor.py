@@ -3207,14 +3207,73 @@ def _ftts_link_index(line, site):
     return str(o) if o else None
 
 
+_ftts_sheet_rates = {"map": None}
+
+
+def _norm_rate(v):
+    """قيمة عمود TE sent capacity -> 1G / 10G / 25G ... (رقم بالـ Mbps زي 10000 او نص زي 10G)."""
+    t = str(v or "").strip().upper().replace(",", "")
+    if not t or t in ("-", "--", "N/A", "NA", "NONE"):
+        return ""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(G|GB|GBPS|GE|M|MB|MBPS)?", t)
+    if not m:
+        return ""
+    x = float(m.group(1))
+    unit = (m.group(2) or "").upper()
+    if unit.startswith("M") or (not unit and x >= 100):      # Mbps
+        x = x / 1000.0
+    if x <= 0:
+        return ""
+    return f"{int(x)}G" if x == int(x) else f"{x:g}G"
+
+
+def _load_ftts_sheet_rates():
+    """site -> {رقم اللينك: rate} من شيت FTTS_Inservice*.xlsx: اسم الـ FTTS في عمود Link والـ rate تحت TE sent capacity."""
+    import glob
+    mp = {}
+    files = sorted(glob.glob(os.path.join(_HERE, FTTS_SHEET_PATTERN)), key=os.path.getmtime)
+    if files:
+        try:
+            for rows in read_xlsx_sheets(files[-1]):
+                hi = next((i for i, r in enumerate(rows[:15])
+                           if any(re.fullmatch(r"link", str(v).strip().lower()) for v in r.values())
+                           and any("te sent capacity" in str(v).lower() for v in r.values())), None)
+                if hi is None:
+                    continue
+                hdr = rows[hi]
+                link_c = next(c for c, v in hdr.items() if re.fullmatch(r"link", str(v).strip().lower()))
+                cap_c = next(c for c, v in hdr.items() if "te sent capacity" in str(v).lower())
+                for r in rows[hi + 1:]:
+                    name = str(r.get(link_c) or "").strip()
+                    m = re.search(r"(?:FTTS[\s_-]*)?([A-Za-z]{0,2}\d{3,5}[A-Za-z]?)", name)
+                    rate = _norm_rate(r.get(cap_c))
+                    if not m or not rate:
+                        continue
+                    site = _norm_site(m.group(1))
+                    o = alias_link_ord(name, site)
+                    mp.setdefault(site, {}).setdefault(str(o) if o else "1", rate)
+                break
+            print(f"[rate] FTTS sheet: {len(mp)} sites with TE sent capacity ({os.path.basename(files[-1])})" if mp else
+                  f"[rate] {os.path.basename(files[-1])}: no 'Link' + 'TE sent capacity' columns found - sheet rate disabled", flush=True)
+        except Exception as ex:
+            print(f"[rate] could not read {os.path.basename(files[-1])}: {ex}", flush=True)
+    _ftts_sheet_rates["map"] = mp
+
+
 def ftts_rate(label, line="", ords=None):
-    """الـ rate من الشيت: 1G / 10G. لو السايت له لينكين rates مختلفة بنعرف اللينك من اسم الـ alarm (1st/2nd او _1/_2)
-    او من اللينكات الواقعة (ords)، ولو معرفناش بنكتب الاتنين (1G / 10G). فاضي لو السايت مش في الشيت."""
+    """rate الـ FTTS: (1) من بيانات الـ alarm نفسها (1103) لو فيها، (2) من شيت FTTS in service (عمود Link / TE sent capacity)،
+    (3) من الجدول الثابت اللي جوه الكود."""
     if not label.startswith("FTTS"):
         return ""
     site = label.split()[-1].upper()
-    links = FTTS_LINK_RATES.get(site)
-    if links:
+    r = lr_rate(line) if line else ""                      # 1103: من الـ Alias / نوع البورت
+    if r:
+        return r
+    if _ftts_sheet_rates["map"] is None:
+        _load_ftts_sheet_rates()
+    for links in (_ftts_sheet_rates["map"].get(_norm_site(site)), FTTS_LINK_RATES.get(site)):
+        if not links:
+            continue
         if ords:
             rs = [links.get(str(o)) for o in ords]
             if all(rs):
@@ -3223,6 +3282,8 @@ def ftts_rate(label, line="", ords=None):
             r = links.get(_ftts_link_index(line, site) or "")
             if r:
                 return r
+            if len(set(links.values())) == 1:
+                return next(iter(links.values()))
     return FTTS_RATES.get(site, "")
 
 
@@ -6199,7 +6260,7 @@ def close_session(sess, wait=15):
     return bool(sess.closed)
 
 
-MTX_ALIAS = {"MOK": "MKT", "MKT": "MOK", "ZHR": "CA4", "CA4": "ZHR"}      # نفس الـ MTX باسمين
+MTX_ALIAS = {"MOK": "MKT", "MKT": "MOK", "ZHR": "CA4", "CA4": "ZHR", "CA5": "CAI5", "CAI5": "CA5"}      # نفس الـ MTX باسمين
 
 
 def _ssh_run(ip, work):
