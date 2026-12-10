@@ -15,6 +15,7 @@ NCE Alarm Monitor - LR / FTTS
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
 ????????????????
+wwwwwwwwwwwwwwwwww
 """
 
 import base64
