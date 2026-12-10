@@ -204,7 +204,7 @@ FLAPMON_TIME_MODE = "last"            # "last" او "first" لو مفيش عمو
 FLAPMON_TIME_COLUMNS = ("last modified", "last occurred")
 FLAPMON_POPUP = True                  # نافذة تنبيه + زمارة زي الداون (بتتحكم فيها الجرس)
 FLAPMON_MAX_AGE_MINUTES = 15          # فلاب اقدم من كده (مثلا اللي في تاريخ الصفحة) مايطلعش تنبيه
-FLAPMON_SAME_MTX_RATIO = 0.6          # لو نسبة الـ LR تحت نفس الـ MTX >= الرقم ده = "نفس الـ MTX" وإلا Different area
+FLAPMON_SAME_MTX_RATIO = 0.7          # لو نسبة الـ LR تحت نفس الـ MTX >= الرقم ده = "نفس الـ MTX" وإلا Different area
 FLAPMON_SLACK = True                  # يبعت الريبورت على Slack كمان (الاساس: بيطلع في الـ cmd بس)
 # ======================================================
 
@@ -5565,9 +5565,13 @@ FLAP_HISTORY_MAX = 50
 
 
 def flap_slack_text(info):
-    """رسالة Slack المختصرة: We have 8 Links flapped at TNT (6 of 8)  /  ... at different areas"""
-    m = re.match(r"(?:Region|Mixed|Same MTX):\s*(.+)", info.get("area", ""))
-    return f"We have {info['n']} Links flapped at {m.group(1) if m else 'different areas'}"
+    """رسالة Slack: We have 8 Links flapped at TNT at 14:32  /  ... at different areas at 14:32
+    الريجن بيظهر لو نسبة الـ Links فيه >= FLAPMON_SAME_MTX_RATIO (70%)، وإلا different areas."""
+    m = re.match(r"(?:Region|Same MTX):\s*(.+?)(?:\s*\(\d+ of \d+\))?$", info.get("area", ""))
+    where = m.group(1).strip() if m else "different areas"
+    t0 = info.get("t0")
+    when = f" at {t0:%H:%M}" if t0 else ""
+    return f"We have {info['n']} Links flapped at {where}{when}"
 
 
 def flap_emit(text, info=None):
