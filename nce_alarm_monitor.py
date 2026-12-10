@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 
 # ===================== التحديث التلقائي من GitHub =====================
 AUTO_UPDATE = True
-SPLASH = True          # شاشة الأنيميشن وقت فحص التحديث (--no-splash من الـ CMD بيقفلها)
+SPLASH = False          # شاشة الأنيميشن وقت فحص التحديث (--no-splash من الـ CMD بيقفلها)
 UPDATE_URL = "https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
 
 
