@@ -14,7 +14,6 @@ NCE Alarm Monitor - LR / FTTS
 التشغيل: دبل كليك على ملف nce_alarm_monitor.pyw (من غير شاشة CMD). نفس الكود، بس امتداد .pyw بيقفل الـ CMD.
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
-tool is updated 
 """
 
 import base64
@@ -136,6 +135,8 @@ API_READ = True                       # بيقرا كل الـ alarms من سي�
 API_MAX_ROWS = 3000
 HOLD_FOR_DIRECTION = False           # True = الـ Down بيستنى لحد ما الهاب/MTX يتلاقى. False = بيتعمل على طول والجزء الناقص بيتسيب فاضي
 UTIL_ENABLED = True                   # بيجيب الـ Utilization بالـ SSH (واحدة واحدة) ويحطه في تمب الـ Down
+SSH_LOGIN_WAIT = 120                 # ثواني نستنى فيها النود يرد بالبرومبت بعد فتح الجلسة (النودز البطيئة / TACACS بيتأخر). كان 40
+SSH_CMD_TIMEOUT = 240                # اقصى وقت لتنفيذ امر واحد على النود (النودز البطيئة في الـ include). كان بيقفل بعد 30 ثانية
 UTIL_LEAD_MINUTES = 1                 # بيبدأ يجيبه قبل ما الـ alarm يبقى احمر بالمدة دي (يعني عند دقيقة 4 لو ALERT_AFTER_MINUTES = 5)
 FULL_PAGE_READ = False                 # False = بيقرا الصفوف الظاهرة في الصفحة بس (صغّر الصفحة عشان كل الصفوف تظهر)
 FULL_SCAN_EVERY_SECONDS = 30          # كل قد ايه يفحص الذاكرة (الفحص بياخد ثواني قليلة؛ الصفوف الظاهرة بتتقرا كل فحص عادي)
@@ -5284,9 +5285,12 @@ def _load_ftts_hubs():
                     if site and hub and site not in mp:
                         mp[site] = hub
                 break
-            print(f"[hub] FTTS in-service sheet: {len(mp)} sites with Current Hub ({os.path.basename(files[-1])})", flush=True)
+            print(f"[hub] FTTS in-service sheet: {len(mp)} sites with Current Hub ({os.path.basename(files[-1])})" if mp else
+                  f"[hub] {os.path.basename(files[-1])}: no 'Current Hub' column found - hub fallback disabled", flush=True)
         except Exception as ex:
             print(f"[hub] could not read {os.path.basename(files[-1])}: {ex}", flush=True)
+    else:
+        print(f"[hub] no {FTTS_SHEET_PATTERN} next to the code - hub fallback from the sheet disabled", flush=True)
     _ftts_hubs["map"] = mp
 
 
@@ -5645,32 +5649,24 @@ def debug_key_listener():
 DEBUG_FILE = os.path.join(_HERE, "ssh_api_debug.txt")
 import argparse  # noqa
 # بيجرّب بالترتيب (كل حساب بجلسة جديدة، من غير Refresh)
-def _load_credentials():
-    """بيقرا الحسابات الاحتياطية من credentials.json اللي جنب الكود (مش بيترفع على GitHub). لو مش موجود بيكمل من غيره."""
+def _read_secrets():
+    """بيقرا credentials.json اللي جنب الكود (مش بيترفع على GitHub). لو مش موجود بيرجع فاضي."""
     try:
         with open(os.path.join(_HERE, "credentials.json"), "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
-        return [(str(c["username"]), str(c["password"])) for c in data.get("credentials", [])]
+            return json.load(f)
     except FileNotFoundError:
-        return []
+        return {}
     except Exception as e:
         try:
             log("credentials.json غلط:", e)
         except Exception:
             pass
-        return []
+        return {}
 
 
-def _load_slack_url():
-    try:
-        with open(os.path.join(_HERE, "credentials.json"), "r", encoding="utf-8-sig") as f:
-            return str(json.load(f).get("slack_webhook_url", "")).strip()
-    except Exception:
-        return ""
-
-
-SLACK_WEBHOOK_URL = _load_slack_url() or SLACK_WEBHOOK_URL
-CREDENTIALS = _load_credentials()       # احتياطي. حساب TACACS بيتحط في الاول من شاشة الدخول (في الذاكرة بس)
+_SECRETS = _read_secrets()
+SLACK_WEBHOOK_URL = str(_SECRETS.get("slack_webhook_url", "")).strip() or SLACK_WEBHOOK_URL
+CREDENTIALS = [(str(c["username"]), str(c["password"])) for c in _SECRETS.get("credentials", [])]  # احتياطي. حساب TACACS بيتحط في الاول من شاشة الدخول (في الذاكرة بس)
 COMMAND = "dis int | section i GigabitEthernet | section include ML|Protection|Main|RTN|FTTS|Eband|EBand|EBAND|E-band | i Description|%"      # حالة FTTS
 LR_COMMAND = "dis int | section i Last physical up time | section include LR | i Description|%"                  # حالة LR
 TYPE_ID = "91226120"            # من الـ capture (بيختلف حسب نوع الجهاز: 89391126 لـ PTN)
@@ -6000,7 +5996,7 @@ def login(api, ip, port, title, name, type_id=TYPE_ID):
             print("   ", why)
             continue
         for _ in range(4):
-            state, txt = sess.wait_state(40, auth=True)
+            state, txt = sess.wait_state(SSH_LOGIN_WAIT, auth=True)
             if state == "yn":                                     # "Change now? [Y/N]" بتاعة الباسورد الابتدائي
                 sess.send("n")                                    # زي NCE بالظبط: حرف n وبعدين Enter
                 sess.send("\r")
@@ -6017,12 +6013,14 @@ def login(api, ip, port, title, name, type_id=TYPE_ID):
     raise SystemExit("تسجيل الدخول فشل بكل الحسابات. آخر سبب: " + why)
 
 
-def run_command(sess, cmd, timeout=90):
+def run_command(sess, cmd, timeout=None):
     if not SSH_ENABLED["v"]:
         raise SystemExit("SSH switched off")
+    timeout = timeout or SSH_CMD_TIMEOUT
     sess.mark()
     sess.send_line(cmd)
-    end = time.time() + timeout
+    t_start = time.time()
+    end = t_start + timeout
     while time.time() < end:
         if not SSH_ENABLED["v"]:
             raise SystemExit("SSH switched off")         # get_utilization هيقفل الجلسة بـ quit ويتأكد
@@ -6034,8 +6032,10 @@ def run_command(sess, cmd, timeout=90):
         if state in ("closed", "error"):
             sess.stop()
             raise SystemExit(f"الجلسة وقفت اثناء تنفيذ الامر ({state}): {sess.err or ''}")
-        if state in ("prompt", "timeout"):
+        if state == "prompt":
             break
+        if state == "timeout":                                # النود لسه مارجّعش البرومبت: نكمّل نستنى لحد الـ timeout الكلي (مش نخرج بعد 30 ثانية)
+            print(f"   (النود لسه بيرد... {int(time.time() - t_start)}s من {timeout}s)")
     out = final_text(sess.seg).split("\n")
     if out and out[0].strip() and cmd[:20] in out[0]:             # سطر الـ echo بتاع الأمر
         out = out[1:]
@@ -6423,6 +6423,8 @@ def main():
             SSH_ENABLED["v"] = False
         else:
             CREDENTIALS.insert(0, cred)
+    ftts_current_hub("0")                 # تحميل شيتات HUB_Regions / FTTS_Inservice دلوقتي عشان رسايلهم تظهر اول ما الكود يشتغل
+    hub_region("x")
     threading.Thread(target=slack_worker, daemon=True).start()
     threading.Thread(target=util_worker, daemon=True).start()
 
