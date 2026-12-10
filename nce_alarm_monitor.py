@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 
 # ===================== التحديث التلقائي من GitHub =====================
 AUTO_UPDATE = True
+SPLASH = True          # شاشة الأنيميشن وقت فحص التحديث (--no-splash من الـ CMD بيقفلها)
 UPDATE_URL = "https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
 
 
@@ -57,7 +58,7 @@ def _http_get(url, timeout=10):
               "$w.Proxy=$p;$w.DownloadFile('%s','%s')" % (url, tmp))
         try:
             subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                           check=True, timeout=40, creationflags=0x08000000,
+                           check=True, timeout=25, creationflags=0x08000000,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             with open(tmp, "rb") as fh:
                 data = fh.read()
@@ -70,50 +71,282 @@ def _http_get(url, timeout=10):
             raise RuntimeError("urllib: %r | powershell: %r" % (first, second))
 
 
-def _auto_update():
-    """بيقارن الملف الحالي بالنسخة على GitHub، ولو مختلفة بينزّلها ويعيد التشغيل. النتيجة بتتكتب في update_log.txt"""
+def _upd_note(msg):
+    """النتيجة بتتكتب في update_log.txt جنب الكود."""
+    try:
+        me = os.path.abspath(sys.argv[0])
+        with open(os.path.join(os.path.dirname(me), "update_log.txt"), "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
+    except Exception:
+        pass
+
+
+def _update_worker(state):
+    """بيشتغل في thread: بيفحص وينزّل ويستبدل الملف، وبيحط المرحلة في state["phase"]:
+    checking -> uptodate | found -> updated | error. إعادة التشغيل بتتعمل بعد كده من _auto_update."""
     me = os.path.abspath(sys.argv[0])
-    logf = os.path.join(os.path.dirname(me), "update_log.txt")
-
-    def note(msg):
-        try:
-            with open(logf, "w", encoding="utf-8") as f:
-                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
-        except Exception:
-            pass
-
-    if not AUTO_UPDATE:
-        return note("AUTO_UPDATE = False")
-    if "USERNAME" in UPDATE_URL:
-        return note("UPDATE_URL لسه فيه USERNAME - غيّره برابطك")
-    if os.environ.get("NCE_JUST_UPDATED") == "1":
-        return note("اتحدّث دلوقتي وأعاد التشغيل")
     try:
         if not os.path.isfile(me):
-            return note("مش لاقي الملف: " + me)
+            state["phase"] = "error"
+            return _upd_note("مش لاقي الملف: " + me)
         new = _http_get(UPDATE_URL + "?t=" + str(int(time.time())))
         if len(new) < 1000:
-            return note("الملف اللي اتنزل صغير ومريب (%d bytes)" % len(new))
+            state["phase"] = "error"
+            return _upd_note("الملف النازل صغير ومريب (%d bytes)" % len(new))
         with open(me, "rb") as f:
             cur = f.read()
         if new.replace(b"\r\n", b"\n") == cur.replace(b"\r\n", b"\n"):
-            return note("مفيش تحديث - نفس النسخة")
-        compile(new, "update_check", "exec")
+            state["phase"] = "uptodate"
+            return _upd_note("مفيش تحديث - نفس النسخة")
+        compile(new, "update_check", "exec")             # يتأكد إن الكود سليم قبل ما يستبدل
+        state["phase"] = "found"
+        if state.get("cancel"):
+            return _upd_note("فيه تحديث بس اتلغى من شاشة التحميل")
         tmp = me + ".new"
         with open(tmp, "wb") as f:
             f.write(new)
         try:
-            os.replace(me, me + ".bak")
+            os.replace(me, me + ".bak")                  # نسخة احتياطية من القديم
         except Exception:
             pass
         os.replace(tmp, me)
-        note("اتحدّث بنجاح (%d bytes)" % len(new))
-        subprocess.Popen([sys.executable, me] + sys.argv[1:], env=dict(os.environ, NCE_JUST_UPDATED="1"))
-        sys.exit(0)
-    except SystemExit:
-        raise
+        _upd_note("اتحدّث بنجاح (%d bytes)" % len(new))
+        state["phase"] = "updated"
     except Exception as e:
-        note("فشل: %r" % (e,))
+        state["phase"] = "error"
+        _upd_note("فشل: %r" % (e,))
+
+
+def _mix(c1, c2, k):
+    k = max(0.0, min(1.0, k))
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3))
+
+
+def _ease_out(x):
+    x = max(0.0, min(1.0, x))
+    return 1 - (1 - x) ** 3
+
+
+def _ease_back(x):
+    x = max(0.0, min(1.0, x))
+    return 1 + 2.70158 * (x - 1) ** 3 + 1.70158 * (x - 1) ** 2
+
+
+def _poly_prog(pts, p):
+    """نقط الخط لحد نسبة p من طوله (للرسم التدريجي لعلامة الصح)."""
+    import math
+    segs = [math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+    left, out = max(0.0, min(1.0, p)) * sum(segs), [pts[0]]
+    for i, ln in enumerate(segs):
+        if left >= ln:
+            out.append(pts[i + 1])
+            left -= ln
+        else:
+            k = left / ln if ln else 0
+            out.append((pts[i][0] + (pts[i + 1][0] - pts[i][0]) * k, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * k))
+            break
+    return out
+
+
+def _show_splash(state):
+    """شاشة بداية بأنيميشن: بتفحص التحديث وبتظهر النتيجة (محدّث / فيه تحديث اتنزل / مفيش نت). كليك أو Esc = تخطّي."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception:
+        return
+    import math
+    W, H, CX, CY, R = 480, 300, 240, 120, 38
+    BG, EDGE, TRACK = "#0b1020", "#232a4a", "#1a2144"
+    BLUE, PURPLE, CYAN, GREEN, AMBER = "#4f8cff", "#8b5cf6", "#22d3ee", "#22c55e", "#f59e0b"
+    TXT, MUTED = "#f2f5ff", "#8e99c0"
+    PX0, PX1, PY = 70, W - 70, 274
+    HOLD = {"uptodate": 0.8, "updated": 1.6, "error": 1.4}
+    try:
+        root.overrideredirect(True)
+        try:
+            root.attributes("-topmost", True)
+            root.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry("%dx%d+%d+%d" % (W, H, (sw - W) // 2, max(0, (sh - H) // 2 - 40)))
+        root.configure(bg=BG)
+        cv = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
+        cv.pack()
+        for i in range(0, 160, 2):                                        # تدرّج خفيف من فوق
+            cv.create_rectangle(1, i, W - 1, i + 2, fill=_mix("#1b2350", BG, i / 160.0), outline="")
+        for i in range(48):                                               # شريط ألوان رفيع فوق
+            k = i / 47.0
+            col = _mix(BLUE, PURPLE, k * 2) if k < 0.5 else _mix(PURPLE, CYAN, (k - 0.5) * 2)
+            cv.create_rectangle(i * W / 48.0, 0, (i + 1) * W / 48.0 + 1, 3, fill=col, outline="")
+        cv.create_rectangle(0, 0, W - 1, H - 1, outline=EDGE, width=1)
+        rings = [cv.create_oval(CX - R - k * 8, CY - R - k * 8, CX + R + k * 8, CY + R + k * 8, outline=BG, width=2) for k in range(1, 6)]
+        cv.create_oval(CX - R, CY - R, CX + R, CY + R, outline=TRACK, width=6)
+        arcs = [cv.create_arc(CX - R + o, CY - R + o, CX + R - o, CY + R - o, start=0, extent=90, style="arc", outline=c, width=w)
+                for o, c, w in ((0, BLUE, 6), (11, PURPLE, 4), (19, CYAN, 3))]
+        circle = cv.create_oval(CX, CY, CX, CY, fill=GREEN, outline="", state="hidden")
+        ripple = cv.create_oval(CX, CY, CX, CY, outline=GREEN, width=2, state="hidden")
+        icon = cv.create_line(CX, CY, CX, CY, fill="#ffffff", width=6, capstyle="round", joinstyle="round", state="hidden")
+        dot = cv.create_oval(CX, CY, CX, CY, fill="#ffffff", outline="", state="hidden")
+        cv.create_text(CX, 200, text="NCE Alarm Monitor", fill=TXT, font=("Segoe UI", 17, "bold"))
+        main_t = cv.create_text(CX, 232, text="", fill=MUTED, font=("Segoe UI", 11, "bold"))
+        sub_t = cv.create_text(CX, 254, text="", fill=MUTED, font=("Segoe UI", 9))
+        cv.create_rectangle(PX0, PY, PX1, PY + 4, fill="#161c3a", outline="")
+        bar = cv.create_rectangle(PX0, PY, PX0, PY + 4, fill=BLUE, outline="")
+    except Exception:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        return
+
+    t0 = time.time()
+    S = {"disp": "checking", "since": 0.0, "res_t": None, "out": None, "base": None, "txt_t": 0.0}
+
+    def skip(_e=None):
+        state["cancel"] = True
+        if S["out"] is None:
+            S["out"] = time.time() - t0
+
+    root.bind("<Button-1>", skip)
+    root.bind("<Escape>", skip)
+
+    def put(t, main, sub, col):
+        if S["base"] != main:
+            S["base"], S["txt_t"] = main, t
+        k = (t - S["txt_t"]) / 0.3
+        cv.itemconfig(main_t, text=main, fill=_mix(BG, col, k))
+        cv.itemconfig(sub_t, text=sub, fill=_mix(BG, MUTED, k))
+
+    def frame():
+        t = time.time() - t0
+        try:
+            if S["out"] is None:
+                a = min(1.0, t / 0.35)
+            else:
+                a = max(0.0, 1.0 - (t - S["out"]) / 0.25)
+                if a <= 0.0:
+                    root.destroy()
+                    return
+            try:
+                root.attributes("-alpha", a)
+            except Exception:
+                pass
+            ph = state["phase"]
+            if S["res_t"] is None and ph != S["disp"] and t - S["since"] >= (1.0 if S["disp"] == "checking" else 0.8):
+                if ph == "updated" and S["disp"] == "checking":          # يعرض "New version found" لحظة قبل "Update installed"
+                    ph = "found"
+                S["disp"], S["since"] = ph, t
+                if ph in HOLD:
+                    S["res_t"] = t
+            pulse = 0.5 + 0.5 * math.sin(t * 3.0)
+            if S["res_t"] is None:                                         # ----- شغّال: سبينر + شيمر
+                for i, (spd, base, amp, ph0) in enumerate(((300, 90, 60, 0.0), (-220, 70, 40, 1.0), (160, 50, 30, 2.0))):
+                    cv.itemconfig(arcs[i], start=(t * spd + ph0 * 70) % 360, extent=max(20, base + amp * math.sin(t * (2.2 - i * 0.4) + ph0)))
+                for k, rg in enumerate(rings):
+                    cv.itemconfig(rg, outline=_mix(BG, BLUE if k % 2 == 0 else PURPLE, 0.30 * (1 - k / 5.0) * (0.4 + 0.6 * pulse)))
+                pos = (t * 0.8) % 1.0
+                pos = pos * pos * (3 - 2 * pos)
+                x0 = PX0 - 140 + pos * (PX1 - PX0 + 140)
+                cv.coords(bar, max(PX0, x0), PY, min(PX1, x0 + 140), PY + 4)
+                cv.itemconfig(bar, fill=_mix(BLUE, CYAN, pos))
+                if S["disp"] == "found":
+                    put(t, "New version found", "Installing update" + "." * (int(t * 3) % 4), TXT)
+                elif t > 8:
+                    put(t, "Still checking" + "." * (int(t * 3) % 4), "Slow connection - press Esc to skip", TXT)
+                else:
+                    put(t, "Checking for updates" + "." * (int(t * 3) % 4), "Connecting to GitHub", TXT)
+            else:                                                          # ----- النتيجة
+                rt = t - S["res_t"]
+                col = GREEN if S["disp"] != "error" else AMBER
+                for i in arcs:
+                    cv.itemconfig(i, state="hidden")
+                r = R * _ease_back(rt / 0.45)
+                cv.coords(circle, CX - r, CY - r, CX + r, CY + r)
+                cv.itemconfig(circle, fill=col, state="normal")
+                for k, rg in enumerate(rings):
+                    cv.itemconfig(rg, outline=_mix(BG, col, 0.30 * (1 - k / 5.0) * min(1.0, rt / 0.4)))
+                if rt < 0.8:
+                    rr = R + 40 * _ease_out(rt / 0.8)
+                    cv.coords(ripple, CX - rr, CY - rr, CX + rr, CY + rr)
+                    cv.itemconfig(ripple, outline=_mix(col, BG, rt / 0.8), state="normal")
+                else:
+                    cv.itemconfig(ripple, state="hidden")
+                if S["disp"] == "error":
+                    p = _ease_out((rt - 0.15) / 0.35)
+                    cv.coords(icon, CX, CY - 0.42 * R, CX, CY - 0.42 * R + 0.5 * R * p)
+                    cv.itemconfig(icon, state="normal")
+                    d = 3.5 * p
+                    cv.coords(dot, CX - d, CY + 0.36 * R - d, CX + d, CY + 0.36 * R + d)
+                    cv.itemconfig(dot, state="normal")
+                else:
+                    pts = [(CX - 0.38 * R, CY + 0.02 * R), (CX - 0.10 * R, CY + 0.30 * R), (CX + 0.40 * R, CY - 0.28 * R)]
+                    line = _poly_prog(pts, (rt - 0.2) / 0.4)
+                    if len(line) >= 2:
+                        cv.coords(icon, *[c for p in line for c in p])
+                        cv.itemconfig(icon, state="normal")
+                f = _ease_out(rt / 0.5)
+                cv.coords(bar, PX0, PY, PX0 + (PX1 - PX0) * f, PY + 4)
+                cv.itemconfig(bar, fill=col)
+                if S["disp"] == "uptodate":
+                    put(t, "You’re up to date", "You have the latest version", TXT)
+                elif S["disp"] == "updated":
+                    put(t, "Update installed", "Restarting…", TXT)
+                else:
+                    put(t, "Couldn’t check for updates", "Continuing with the current version", AMBER)
+                if rt >= 0.6 + HOLD[S["disp"]] and S["out"] is None:
+                    S["out"] = t
+        except Exception as e:
+            _upd_note("splash error: %r" % (e,))
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            return
+        root.after(16, frame)
+
+    try:
+        root.focus_force()
+    except Exception:
+        pass
+    root.after(0, frame)
+    try:
+        root.mainloop()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def _auto_update():
+    """بيفحص GitHub (مع شاشة splash متحركة) ولو فيه نسخة أحدث بينزّلها ويعيد التشغيل. أي فشل بيتجاهله."""
+    if not AUTO_UPDATE:
+        return _upd_note("AUTO_UPDATE = False")
+    if "USERNAME" in UPDATE_URL:
+        return _upd_note("UPDATE_URL لسه فيه USERNAME")
+    if os.environ.get("NCE_JUST_UPDATED") == "1":
+        return _upd_note("اتحدّث دلوقتي وأعاد التشغيل")
+    state = {"phase": "checking", "cancel": False}
+    th = threading.Thread(target=_update_worker, args=(state,), daemon=True)
+    th.start()
+    if SPLASH and "--no-splash" not in sys.argv:
+        try:
+            _show_splash(state)
+        except Exception as e:
+            _upd_note("splash فشل: %r" % (e,))
+    if not state["cancel"] or state["phase"] == "updated":
+        th.join(60)
+    if state["phase"] == "updated":
+        try:
+            subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:],
+                             env=dict(os.environ, NCE_JUST_UPDATED="1"))
+        except Exception as e:
+            return _upd_note("اتحدّث بس إعادة التشغيل فشلت: %r" % (e,))
+        sys.exit(0)
 
 
 _auto_update()
@@ -5198,9 +5431,12 @@ def flap_parse_rows(rows, mode=None, use_header=True):
         if not times:
             continue
         kind, code = row_node(line)
-        out.append({"lr": "LR" + str(int(lm.group(1))), "rate": flap_find_rate(line),
+        rate = flap_find_rate(line)
+        alias_hub = flap_hub_name(flap_alias_of(line) or line)
+        te_hub = te_link_hub(int(lm.group(1)), alias_hub, rate, line)        # اسم الهاب من شيت all TE links (End B)
+        out.append({"lr": "LR" + str(int(lm.group(1))), "rate": rate,
                     "mtx": code if kind == "mtx" else "",
-                    "hub": flap_hub_name(flap_alias_of(line) or line), "region": hub_region(flap_hub_name(flap_alias_of(line) or line)),
+                    "hub": te_hub or alias_hub, "region": (hub_region(te_hub) if te_hub else "") or hub_region(alias_hub),
                     "when": min(times) if mode == "first" else max(times)})
     return out
 
@@ -5449,6 +5685,80 @@ def hub_region(hub):
     if hub and hub not in _hub_reg["unknown"]:
         _hub_reg["unknown"].add(hub)
         print(f"[flap] hub not in the regions sheet: {hub}", flush=True)
+    return ""
+
+
+TE_LINKS_PATTERN = "ALL_TE_links*.xlsx"          # شيت all TE links (LR/CID + End A + End B = اسم الهاب) جنب الكود، والأحدث هو اللي بيتاخد
+_te_links = {"map": None, "warned": False}
+
+
+def _load_te_links():
+    """LR -> قايمة صفوف {rate, a, b} من شيت all TE links (عمود LR/CID وعمود End B = اسم الهاب). نفس الرقم ممكن يتكرر."""
+    import glob
+    mp = {}
+    files = sorted(glob.glob(os.path.join(_HERE, TE_LINKS_PATTERN)), key=os.path.getmtime)
+    if files:
+        try:
+            for rows in read_xlsx_sheets(files[-1]):
+                hi = next((i for i, r in enumerate(rows[:15])
+                           if any(re.fullmatch(r"lr\s*/\s*cid|lr", str(v).strip().lower()) for v in r.values())
+                           and any(str(v).strip().lower() == "end b" for v in r.values())), None)
+                if hi is None:
+                    continue
+                hdr = rows[hi]
+                lr_c = next(c for c, v in hdr.items() if re.fullmatch(r"lr\s*/\s*cid|lr", str(v).strip().lower()))
+                b_c = next(c for c, v in hdr.items() if str(v).strip().lower() == "end b")
+                a_c = next((c for c, v in hdr.items() if str(v).strip().lower() == "end a"), None)
+                r_c = next((c for c, v in hdr.items() if str(v).strip().lower().startswith("rate")), None)
+                for r in rows[hi + 1:]:
+                    m = re.fullmatch(r"\s*(\d+)(?:\.0)?\s*", str(r.get(lr_c) or ""))
+                    b = str(r.get(b_c) or "").strip()
+                    if m and b:
+                        mp.setdefault(int(m.group(1)), []).append(
+                            {"rate": str(r.get(r_c) or "").strip() if r_c else "", "a": str(r.get(a_c) or "").strip() if a_c else "", "b": b})
+                break
+            print(f"[flap] TE links sheet: {len(mp)} LR numbers ({os.path.basename(files[-1])})" if mp else
+                  f"[flap] {os.path.basename(files[-1])}: no 'LR/CID' + 'End B' columns found - LR hub lookup disabled", flush=True)
+        except Exception as ex:
+            print(f"[flap] could not read {os.path.basename(files[-1])}: {ex}", flush=True)
+    elif not _te_links["warned"]:
+        _te_links["warned"] = True
+        print(f"[flap] no {TE_LINKS_PATTERN} next to the code - hub comes from the alarm name only", flush=True)
+    _te_links["map"] = mp
+
+
+def te_link_hub(lr_no, alias_hub="", rate="", line=""):
+    """اسم الهاب (End B) للـ LR من شيت all TE links.
+    لو الرقم متكرر في الشيت بنقارن كل صف بمعلومات الـ alarm (اسم الهاب في الـ alarm + الـ rate) ونختار الصح.
+    لو مش قادرين نحسم بيرجّع "" والكود بيكمل بالاسم اللي في الـ alarm."""
+    if _te_links["map"] is None:
+        _load_te_links()
+    cands = _te_links["map"].get(int(lr_no)) or []
+    if not cands:
+        return ""
+    if len({_hub_key(c["b"]) for c in cands}) == 1:
+        return cands[0]["b"]
+    kl = _hub_key(line)
+    want_rate = re.sub(r"\s", "", rate or "").upper()
+    scored = []
+    for c in cands:
+        kb = _hub_key(c["b"])
+        kb2 = re.sub(r"^(el|al)", "", kb)
+        name = 0.0
+        for k in (kb, kb2):
+            if len(k) >= 4 and k in kl:
+                name = 1.0
+        if alias_hub:
+            name = max(name, _similarity(alias_hub, c["b"]))
+        rate_ok = bool(want_rate) and re.sub(r"\s", "", c["rate"]).upper() == want_rate
+        scored.append((name + (0.15 if rate_ok else 0.0), name, rate_ok, c))
+    scored.sort(key=lambda x: -x[0])
+    top = scored[0]
+    if top[1] >= 0.75 and (len(scored) == 1 or top[0] > scored[1][0]):
+        return top[3]["b"]
+    by_rate = [x for x in scored if x[2]]                 # مفيش اسم واضح: لو صف واحد بس هو اللي رايته زي الـ alarm
+    if len(by_rate) == 1 and by_rate[0][1] >= 0.5:
+        return by_rate[0][3]["b"]
     return ""
 
 
