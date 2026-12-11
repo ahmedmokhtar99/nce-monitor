@@ -295,7 +295,7 @@ def _show_splash(state):
                 elif t > 8:
                     put(t, "Still checking" + "." * (int(t * 3) % 4), "Slow connection - press Esc to skip", TXT)
                 else:
-                    put(t, "Checking for updates" + "." * (int(t * 3) % 4), "Connecting to GitHub", TXT)
+                    put(t, "Checking for updates" + "." * (int(t * 3) % 4), "", TXT)
             else:                                                          # ----- النتيجة
                 rt = t - S["res_t"]
                 col = GREEN if S["disp"] != "error" else AMBER
