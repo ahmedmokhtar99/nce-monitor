@@ -295,7 +295,7 @@ def _show_splash(state):
                 elif t > 8:
                     put(t, "Still checking" + "." * (int(t * 3) % 4), "Slow connection - press Esc to skip", TXT)
                 else:
-                    put(t, "Checking for updates" + "." * (int(t * 3) % 4), "", TXT)
+                    put(t, "Checking for updates" + "." * (int(t * 3) % 4), "Connecting to GitHub", TXT)
             else:                                                          # ----- النتيجة
                 rt = t - S["res_t"]
                 col = GREEN if S["disp"] != "error" else AMBER
@@ -469,7 +469,10 @@ ANIM_MS = 13              # سرعة الحركة (ملي ثانية للفري�
 FLAPMON_ENABLED = True
 FLAPMON_URL = ("https://10.21.120.43:31943/eviewwebsite/index.html?nceapp=Common_Alarm"
                "#path=/fmAlarmApp/fmAlarmView&_t=1792930687")   # صفحة الـ alarms بتاعة الـ flapping (بتتفتح في تاب خلفي في نفس الكروم)
-FLAPMON_CHECK_SECONDS = 60
+FLAPMON_CHECK_SECONDS = 30
+FLAPMON_SETTLE_SECONDS = 60           # لما يلاقي فلاب يستنى لحد ما يهدى (مفيش لينكات جديدة 60 ثانية) وبعدين يبعت ريبورت واحد بالعدد النهائي
+FLAPMON_MAX_WAIT_SECONDS = 300        # لو الفلاب مكمّل اكتر من كده يبعت اللي اتجمع لحد دلوقتي ومايفضلش مستني
+FLAPMON_REREPORT_RATIO = 1.25         # بعد ما الريبورت يتبعت: ريبورت جديد لنفس الفلاب بس لو العدد زاد 25%+ (موجة تانية)
 FLAPMON_MIN_LRS = 20                  # اكتر من العدد ده من الـ LR
 FLAPMON_WINDOW_SECONDS = 60           # كل اوقاتهم جوه نافذة 60 ثانية
 FLAPMON_TIME_MODE = "last"            # "last" او "first" لو مفيش عمود Last Modified
@@ -5496,7 +5499,13 @@ def flap_find_bursts(events, min_lrs=None, window=None):
             i = j
         else:
             i += 1
-    return bursts
+    merged = []                          # فلاب طويل اتقسم على اكتر من نافذة: بنضمّ النوافذ القريبة (<= FLAPMON_SETTLE_SECONDS) في واحد
+    for b in bursts:
+        if merged and (min(e["when"] for e in b) - max(e["when"] for e in merged[-1])).total_seconds() <= FLAPMON_SETTLE_SECONDS:
+            merged[-1] = merged[-1] + b
+        else:
+            merged.append(b)
+    return merged
 
 
 def flap_format_report(grp, rate_map, area=""):
@@ -5888,26 +5897,46 @@ def flap_check(rows, mode=None, use_header=True, src=""):
     bursts = flap_find_bursts(events)
     if DEBUG:
         log(f"[flap] bursts found (> {FLAPMON_MIN_LRS} LRs in {FLAPMON_WINDOW_SECONDS}s): {len(bursts)}")
+    now = datetime.now()
     for grp in bursts:
         key = min(e["when"] for e in grp)
         n = len({e["lr"] for e in grp})
-        age_min = (datetime.now() - max(e["when"] for e in grp)).total_seconds() / 60
-        if _flap_reported.get(key, 0) >= n:
+        t1 = max(e["when"] for e in grp)
+        age_min = (now - t1).total_seconds() / 60
+        st = _flap_pending.get(key)
+        if st is None:
+            if age_min > FLAPMON_MAX_AGE_MINUTES:                       # قديم (من قبل ما البرنامج يفتح): مايتبعتش
+                _flap_pending[key] = {"first": now, "grew": now, "sig": (n, t1), "sent": n}
+                if DEBUG:
+                    log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S} ({age_min:.0f} min ago): older than FLAPMON_MAX_AGE_MINUTES={FLAPMON_MAX_AGE_MINUTES} - ignored")
+                continue
+            st = _flap_pending[key] = {"first": now, "grew": min(now, t1), "sig": (n, t1), "sent": 0}
             if DEBUG:
-                log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S} ({age_min:.0f} min ago): already alerted earlier in this run - skipped")
+                log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S}: new - waiting {FLAPMON_SETTLE_SECONDS}s to see if it grows")
+        elif st["sig"] != (n, t1):
+            st["sig"], st["grew"] = (n, t1), now                         # لسه بيزيد: نعيد العدّ
+        if st["sent"]:
+            if n >= st["sent"] * FLAPMON_REREPORT_RATIO:                 # موجة تانية كبيرة على نفس الفلاب
+                st["sent"], st["first"] = 0, now
+            else:
+                continue
+        quiet = (now - st["grew"]).total_seconds()
+        waited = (now - st["first"]).total_seconds()
+        if quiet < FLAPMON_SETTLE_SECONDS and waited < FLAPMON_MAX_WAIT_SECONDS:
+            if DEBUG:
+                log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S}: still settling (quiet {quiet:.0f}s of {FLAPMON_SETTLE_SECONDS}s)")
             continue
+        st["sent"] = n
         _flap_reported[key] = n
-        if age_min > FLAPMON_MAX_AGE_MINUTES:
-            if DEBUG:
-                log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S} ({age_min:.0f} min ago): older than FLAPMON_MAX_AGE_MINUTES={FLAPMON_MAX_AGE_MINUTES} - ignored")
-            continue
         if DEBUG:
-            log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S} ({age_min:.0f} min ago): NEW -> alert")
+            log(f"[flap] burst {n} LRs at {key:%m-%d %H:%M:%S} ({age_min:.0f} min ago): settled -> alert")
         area = flap_area(grp)
         lrs = sorted({e["lr"] for e in grp}, key=lambda x: int(x[2:]))
         flap_emit(flap_format_report(grp, rate_map, area),
                   {"n": len(lrs), "area": area, "lrs": [(lr, rate_map.get(lr) or "") for lr in lrs],
-                   "t0": min(e["when"] for e in grp), "t1": max(e["when"] for e in grp)})
+                   "t0": min(e["when"] for e in grp), "t1": t1})
+    for k in [k for k in _flap_pending if (now - k).total_seconds() > 6 * 3600]:     # تنضيف القديم
+        del _flap_pending[k]
     return len(events), len(bursts)
 
 
@@ -5968,6 +5997,7 @@ def flap_resolve_tab():
 
 
 _flap_reported = {}
+_flap_pending = {}      # بداية الفلاب -> حالته (أول مرة اتشاف / آخر مرة زاد / اتبعت ولا لأ)
 
 
 flap_history = []        # اخر الفلابنج اللي اتكشف (الاحدث اولا): بيفضل متاح في تاب Flaps حتى لو دوست I saw it
