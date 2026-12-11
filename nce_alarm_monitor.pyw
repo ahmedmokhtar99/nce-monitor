@@ -13,7 +13,6 @@ NCE Alarm Monitor - LR / FTTS
 
 التشغيل: دبل كليك على ملف nce_alarm_monitor.pyw (من غير شاشة CMD). نفس الكود، بس امتداد .pyw بيقفل الـ CMD.
 اول مرة: هيفتح نافذة كروم خاصة بالبرنامج، سجل فيها دخول NCE وافتح الـ view.
-????????????????????????
 للتشخيص من CMD:  python nce_alarm_monitor.pyw --debug   |   لتجربة الشكل: --test
 """
 
@@ -1959,7 +1958,6 @@ def api_rows(ws_url, prefer="occur", skip_cleared=True):
 
 IPV4_RE = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
 SSH_ENABLED = {"v": True}      # سويتش SSH: False = الكود شغال زي زمان (من غير Utilization ومن غير ما يدخل على اي نود)
-TACACS_SET = {"v": False}     # True لما يتدخل حساب TACACS (من شاشة الدخول أو من سويتش SSH) - لو لأ والسويتش اتفتح بيطلبه
 AUTO_SEND = {"v": False}     # False = Manual (زرار Send)، True = Automatic (التمب بيتبعت لوحده)
 AUTO_MISSING_WAIT = 60         # في Automatic: لو التمب ناقص جزء (الهاب لسه مش لاقيينه) بنستنى كام ثانية قبل ما نبعته
 ROW_IP = {}           # نص الصف -> IP الجهاز اللي الـ alarm جاي منه
@@ -3979,10 +3977,6 @@ class UI:
             note("[mode] AUTOMATIC: reports are sent to Slack by themselves" if v else "[mode] MANUAL: press Send to post a report")
 
         def _set_ssh(v):
-            if v and not ssh_enable_request(self.root):          # اتعمل Skip في الأول: بيطلب اليوزر والباسورد دلوقتي
-                SSH_ENABLED["v"] = False
-                note("[ssh] stays OFF: no TACACS account entered")
-                return
             SSH_ENABLED["v"] = v
             if not v:
                 util_boot["wait"] = False
@@ -6779,7 +6773,7 @@ def get_utilization(ip, kind, lr_no=None, mode="down", site=None):
 
 
 
-def ask_tacacs(parent=None):      # parent = نافذة البرنامج: بتتفتح فوقها لما SSH يتفتح من جوه (من غيره = شاشة البداية)
+def ask_tacacs():
     """شاشة دخول بتطلب حساب TACACS (للـ SSH بتاع الـ Utilization). بيتحفظ في الذاكرة بس. بيرجّع (user, pwd) او None لو قفلتها."""
     try:
         import tkinter as tk
@@ -6788,7 +6782,7 @@ def ask_tacacs(parent=None):      # parent = نافذة البرنامج: بتت
         u = input("TACACS username: ").strip()
         return (u, getpass.getpass("TACACS password: ")) if u else None
     BG, CARD, CY, RED, TXT, DIM = "#07080F", "#0D1120", "#00BCD4", "#FF5C7C", "#E6ECF5", "#8A96AB"
-    r = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    r = tk.Tk()
     r.title("NCE Watch - Login")
     r.configure(bg=CY)
     r.resizable(False, False)
@@ -6798,8 +6792,7 @@ def ask_tacacs(parent=None):      # parent = نافذة البرنامج: بتت
     box = tk.Frame(r, bg=BG)
     box.pack(fill="both", expand=True, padx=2, pady=2)
     tk.Label(box, text="NCE WATCH", bg=BG, fg=CY, font=("Segoe UI", 18, "bold")).pack(pady=(22, 0))
-    tk.Label(box, text="Enter your TACACS account to turn SSH on" if parent is not None else "TACACS account (SSH utilization)",
-             bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(pady=(0, 14))
+    tk.Label(box, text="TACACS account (SSH utilization)", bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(pady=(0, 14))
     res = {"v": None}
 
     def field(label, show=None):
@@ -6821,7 +6814,7 @@ def ask_tacacs(parent=None):      # parent = نافذة البرنامج: بتت
         res["v"] = (u, p)
         r.destroy()
 
-    btn = tk.Label(box, text="TURN SSH ON" if parent is not None else "START", bg=CY, fg=BG, font=("Segoe UI", 11, "bold"), cursor="hand2", pady=7)
+    btn = tk.Label(box, text="START", bg=CY, fg=BG, font=("Segoe UI", 11, "bold"), cursor="hand2", pady=7)
     btn.pack(fill="x", padx=36, pady=(8, 0))
     btn.bind("<Button-1>", go)
 
@@ -6829,40 +6822,15 @@ def ask_tacacs(parent=None):      # parent = نافذة البرنامج: بتت
         res["v"] = "skip"
         r.destroy()
 
-    sk = tk.Label(box, text="Cancel  (keep SSH off)" if parent is not None else "Skip  (SSH off)", bg=BG, fg=DIM, font=("Segoe UI", 9), cursor="hand2")
+    sk = tk.Label(box, text="Skip  (SSH off)", bg=BG, fg=DIM, font=("Segoe UI", 9), cursor="hand2")
     sk.pack(pady=(10, 0))
     sk.bind("<Button-1>", skip)
     for w in (eu, ep, r):
         w.bind("<Return>", go)
     r.bind("<Escape>", lambda e: r.destroy())
     eu.focus_force()
-    if parent is not None:
-        try:
-            r.grab_set()
-        except Exception:
-            pass
-        parent.wait_window(r)
-    else:
-        r.mainloop()
+    r.mainloop()
     return res["v"]
-
-
-def ssh_enable_request(parent=None):
-    """SSH بيتفتح من السويتش: لو اتعمل Skip في الأول ومفيش حساب TACACS، بيطلب اليوزر والباسورد.
-    بيرجّع True لو SSH ينفع يشتغل، و False لو الشخص لغى (والسويتش بيفضل OFF)."""
-    if TACACS_SET["v"]:
-        return True
-    try:
-        cred = ask_tacacs(parent)
-    except Exception as e:
-        note(f"[ssh] could not open the login window: {e}")
-        return False
-    if not cred or cred == "skip":
-        return False
-    CREDENTIALS[:] = [c for c in CREDENTIALS if c[0] != cred[0]]
-    CREDENTIALS.insert(0, cred)                 # في الذاكرة بس
-    TACACS_SET["v"] = True
-    return True
 
 
 def main():
@@ -6906,7 +6874,6 @@ def main():
             SSH_ENABLED["v"] = False
         else:
             CREDENTIALS.insert(0, cred)
-            TACACS_SET["v"] = True
     ftts_current_hub("0")                 # تحميل شيتات HUB_Regions / FTTS_Inservice دلوقتي عشان رسايلهم تظهر اول ما الكود يشتغل
     hub_region("x")
     threading.Thread(target=slack_worker, daemon=True).start()
