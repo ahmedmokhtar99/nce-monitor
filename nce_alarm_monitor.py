@@ -37,46 +37,78 @@ from datetime import datetime, timedelta
 # ===================== التحديث التلقائي من GitHub =====================
 AUTO_UPDATE = True
 SPLASH = True          # شاشة الأنيميشن وقت فحص التحديث (--no-splash من الـ CMD بيقفلها)
-UPDATE_URL ="https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
+UPDATE_URL = "https://raw.githubusercontent.com/ahmedmokhtar99/nce-monitor/main/nce_alarm_monitor.py"
 
 
-def _http_get(url, timeout=10):
-    """urllib عادي، ولو فشل (زي 407 Proxy) بيجرّب PowerShell بحساب ويندوز الحالي من غير باسورد."""
-    req = urllib.request.Request(url, headers={"User-Agent": "nce-updater", "Cache-Control": "no-cache"})
+def _http_get(url, timeout=10, accept=None):
+    """urllib عادي، ولو فشل بسبب الـ Proxy (407 أو مفيش اتصال) بيجرّب PowerShell بحساب ويندوز الحالي من غير باسورد.
+    ردود السيرفر الحقيقية (404 / 403) مش بتروح للـ PowerShell."""
+    hdr = {"User-Agent": "nce-updater", "Cache-Control": "no-cache", "Pragma": "no-cache"}
+    if accept:
+        hdr["Accept"] = accept
+    req = urllib.request.Request(url, headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
-    except Exception as first:
-        if os.name != "nt":
+    except urllib.error.HTTPError as first:
+        if first.code != 407:
             raise
-        tmp = os.path.join(os.environ.get("TEMP") or os.path.dirname(os.path.abspath(sys.argv[0])), "nce_update_dl.tmp")
-        ps = ("$ErrorActionPreference='Stop';"
-              "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
-              "$w=New-Object System.Net.WebClient;"
-              "$p=[System.Net.WebRequest]::GetSystemWebProxy();"
-              "$p.Credentials=[System.Net.CredentialCache]::DefaultCredentials;"
-              "$w.Proxy=$p;$w.DownloadFile('%s','%s')" % (url, tmp))
+        err = first
+    except Exception as first:
+        err = first
+    if os.name != "nt":
+        raise err
+    tmp = os.path.join(os.environ.get("TEMP") or os.path.dirname(os.path.abspath(sys.argv[0])), "nce_update_dl.tmp")
+    ps = ("$ErrorActionPreference='Stop';"
+          "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+          "$w=New-Object System.Net.WebClient;"
+          "$w.Headers.Add('User-Agent','nce-updater');" + ("$w.Headers.Add('Accept','%s');" % accept if accept else "") +
+          "$p=[System.Net.WebRequest]::GetSystemWebProxy();"
+          "$p.Credentials=[System.Net.CredentialCache]::DefaultCredentials;"
+          "$w.Proxy=$p;$w.DownloadFile('%s','%s')" % (url, tmp))
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       check=True, timeout=25, creationflags=0x08000000,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with open(tmp, "rb") as fh:
+            data = fh.read()
         try:
-            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                           check=True, timeout=25, creationflags=0x08000000,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            with open(tmp, "rb") as fh:
-                data = fh.read()
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-            return data
-        except Exception as second:
-            raise RuntimeError("urllib: %r | powershell: %r" % (first, second))
+            os.remove(tmp)
+        except Exception:
+            pass
+        return data
+    except Exception as second:
+        raise RuntimeError("urllib: %r | powershell: %r" % (err, second))
+
+
+def _fetch_latest():
+    """أحدث نسخة من GitHub. بيجرّب الـ API الأول (مفيش كاش CDN بتاع raw اللي بيستنى ~5 دقايق)،
+    ولو فشل بيرجع لرابط raw. بيرجّع (bytes, "api" | "raw")."""
+    import re as _re
+    m = _re.match(r"https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$", UPDATE_URL)
+    if m:
+        u, r, br, path = m.groups()
+        try:
+            return _http_get("https://api.github.com/repos/%s/%s/contents/%s?ref=%s&t=%d" % (u, r, path, br, int(time.time())),
+                             accept="application/vnd.github.raw"), "api"
+        except Exception:
+            pass
+    return _http_get(UPDATE_URL + "?t=" + str(int(time.time()))), "raw"
 
 
 def _upd_note(msg):
-    """النتيجة بتتكتب في update_log.txt جنب الكود."""
+    """بيسجّل في update_log.txt جنب الكود (آخر 40 سطر)."""
     try:
         me = os.path.abspath(sys.argv[0])
-        with open(os.path.join(os.path.dirname(me), "update_log.txt"), "w", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
+        path = os.path.join(os.path.dirname(me), "update_log.txt")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                old = f.read().splitlines()[-39:]
+        except Exception:
+            old = []
+        old.append(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(old) + "\n")
     except Exception:
         pass
 
@@ -89,15 +121,20 @@ def _update_worker(state):
         if not os.path.isfile(me):
             state["phase"] = "error"
             return _upd_note("مش لاقي الملف: " + me)
-        new = _http_get(UPDATE_URL + "?t=" + str(int(time.time())))
+        new, src = _fetch_latest()
         if len(new) < 1000:
             state["phase"] = "error"
-            return _upd_note("الملف النازل صغير ومريب (%d bytes)" % len(new))
+            return _upd_note("الملف النازل صغير ومريب (%d bytes) من %s" % (len(new), src))
         with open(me, "rb") as f:
             cur = f.read()
-        if new.replace(b"\r\n", b"\n") == cur.replace(b"\r\n", b"\n"):
+        import hashlib
+        hn = hashlib.sha1(new.replace(b"\r\n", b"\n")).hexdigest()[:8]
+        hc = hashlib.sha1(cur.replace(b"\r\n", b"\n")).hexdigest()[:8]
+        info = "GitHub[%s]=%s %dB | المحلي=%s %dB | %s" % (src, hn, len(new), hc, len(cur), os.path.basename(me))
+        if hn == hc:
             state["phase"] = "uptodate"
-            return _upd_note("مفيش تحديث - نفس النسخة")
+            return _upd_note("مفيش تحديث - نفس النسخة | " + info)
+        _upd_note("فيه نسخة مختلفة على GitHub | " + info)
         compile(new, "update_check", "exec")             # يتأكد إن الكود سليم قبل ما يستبدل
         state["phase"] = "found"
         if state.get("cancel"):
@@ -330,6 +367,8 @@ def _auto_update():
         return _upd_note("UPDATE_URL لسه فيه USERNAME")
     if os.environ.get("NCE_JUST_UPDATED") == "1":
         return _upd_note("اتحدّث دلوقتي وأعاد التشغيل")
+    if "--no-update" in sys.argv or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "no_update.txt")):
+        return _upd_note("التحديث متوقف (no_update.txt أو --no-update) - نسختك المحلية متتغيرش")
     state = {"phase": "checking", "cancel": False}
     th = threading.Thread(target=_update_worker, args=(state,), daemon=True)
     th.start()
